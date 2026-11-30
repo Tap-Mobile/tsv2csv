@@ -1,0 +1,143 @@
+#!/usr/bin/osascript -l JavaScript
+// tsv2table: turn a text table into a real table you can paste into Slack
+// (and Google Docs, Notion, Mail...).
+//
+// Slack only builds a table when the clipboard holds an HTML <table>. Text
+// copied from a terminal or a chat holds only plain text, so this script reads
+// that text, parses the table, and puts back both an HTML table and a clean
+// tab-separated copy.
+//
+// Understands:
+//   - tab-separated text (TSV)
+//   - box-drawing tables  ┌──┬──┐ │ a │ b │  (incl. cells wrapped over lines)
+//   - markdown / ASCII pipe tables  | a | b |  and  +---+---+
+//
+// Usage:
+//   tsv2table               clipboard -> clipboard (then paste into Slack)
+//   tsv2table FILE          read FILE instead of the clipboard ("-" = stdin)
+//   tsv2table --print ...   print the parsed table as TSV, leave clipboard alone
+//   tsv2table --html ...    print the HTML table, leave clipboard alone
+
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+
+const USAGE = 'usage: tsv2table [--print | --html] [FILE | -]';
+
+const BOX_BAR = /[│┃║]/;
+const BORDER = /^[\s|:+\-=─━═┌┐└┘├┤┬┴┼╭╮╰╯╔╗╚╝╠╣╦╩╬╞╡╪╟╢╫┏┓┗┛┣┫┳┻╋]+$/;
+const HAS_RULE = /[-=─━═]/;
+
+const isBorder = l => BORDER.test(l) && HAS_RULE.test(l);
+const isPipeRow = l => /^[│┃║|]/.test(l) || BOX_BAR.test(l);
+
+function splitRow(line) {
+  const parts = line.split(BOX_BAR.test(line) ? /[│┃║]/ : '|');
+  if (parts.length && parts[0].trim() === '') parts.shift();
+  if (parts.length && parts[parts.length - 1].trim() === '') parts.pop();
+  return parts.map(p => p.trim()
+    .replace(/\*\*(.+?)\*\*/g, '$1')   // markdown bold
+    .replace(/`([^`]+)`/g, '$1'));     // markdown code
+}
+
+// Join several physical lines that make up one logical row (wrapped cells).
+function mergeLines(lines) {
+  const rows = lines.map(splitRow);
+  const width = Math.max(...rows.map(r => r.length));
+  const out = [];
+  for (let i = 0; i < width; i++) {
+    out.push(rows.map(r => r[i] || '').filter(Boolean).join(' '));
+  }
+  return out;
+}
+
+function parseDrawnTable(lines) {
+  lines = lines.filter(l => isBorder(l) || isPipeRow(l));
+  // Group physical lines between border lines.
+  const groups = [];
+  let cur = [];
+  for (const l of lines) {
+    if (isBorder(l)) { if (cur.length) groups.push(cur); cur = []; }
+    else cur.push(l);
+  }
+  if (cur.length) groups.push(cur);
+  if (!groups.length) return null;
+
+  // With a border between every row (3+ groups), several lines in one group
+  // are one wrapped row. With only header/body borders (markdown, MySQL-style),
+  // every body line is its own row.
+  const rowPerLine = groups.length <= 2;
+  const rows = [];
+  groups.forEach((g, i) => {
+    if (rowPerLine && i > 0) g.forEach(l => rows.push(splitRow(l)));
+    else rows.push(mergeLines(g));
+  });
+  return rows;
+}
+
+function parseTable(raw) {
+  let lines = raw.replace(/\r/g, '').split('\n');
+  while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
+  while (lines.length && lines[0].trim() === '') lines.shift();
+
+  const trimmed = lines.map(l => l.trim());
+  let rows = null;
+  if (trimmed.some(l => isPipeRow(l) && splitRow(l).length > 1)) {
+    rows = parseDrawnTable(trimmed);
+  } else if (raw.includes('\t')) {
+    rows = lines.map(l => l.split('\t').map(c => c.trim()));
+  }
+  if (!rows || !rows.length) return null;
+
+  // Pad every row to the same width (ragged rows break table detection).
+  const width = Math.max(...rows.map(r => r.length));
+  return rows.map(r => r.concat(Array(width - r.length).fill('')));
+}
+
+function toHtml(rows) {
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const cell = (tag, s) => `<${tag}>${esc(s)}</${tag}>`;
+  const [head, ...body] = rows;
+  return '<meta charset="utf-8"><table>' +
+    '<thead><tr>' + head.map(c => cell('th', c)).join('') + '</tr></thead>' +
+    '<tbody>' + body.map(r => '<tr>' + r.map(c => cell('td', c)).join('') + '</tr>').join('') + '</tbody>' +
+    '</table>';
+}
+
+const toTsv = rows => rows.map(r => r.join('\t')).join('\n');
+
+function readInput(path) {
+  if (path === '-') {
+    const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+    return ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
+  }
+  const s = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+  if (s.isNil()) throw new Error(`cannot read ${path}`);
+  return ObjC.unwrap(s);
+}
+
+function run(argv) {
+  let mode = 'clipboard';
+  let path = null;
+  for (const a of argv) {
+    if (a === '--print') mode = 'print';
+    else if (a === '--html') mode = 'html';
+    else if (a === '-h' || a === '--help') return USAGE;
+    else if (a.startsWith('--')) throw new Error(`unknown option ${a}\n${USAGE}`);
+    else path = a;
+  }
+
+  const pb = $.NSPasteboard.generalPasteboard;
+  const raw = path ? readInput(path) : ObjC.unwrap(pb.stringForType($.NSPasteboardTypeString));
+  if (!raw) throw new Error('no text to convert. Nothing changed.');
+
+  const rows = parseTable(raw);
+  if (!rows) throw new Error('no table found (tabs, │ or | columns). Nothing changed.');
+
+  if (mode === 'print') return toTsv(rows);
+  if (mode === 'html') return toHtml(rows);
+
+  pb.clearContents;
+  pb.setStringForType($(toHtml(rows)), $.NSPasteboardTypeHTML);
+  pb.setStringForType($(toTsv(rows)), $.NSPasteboardTypeString);
+  return `Table ready: ${rows.length} rows × ${rows[0].length} columns. Paste into Slack.`;
+}
